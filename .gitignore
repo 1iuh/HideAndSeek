@@ -1,0 +1,5 @@
+# Godot 的导入缓存和编辑器状态，会自动重新生成
+.godot/
+
+# macOS
+.DS_Store
