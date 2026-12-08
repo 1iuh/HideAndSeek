@@ -109,6 +109,15 @@ func add_light(col: Color, radius_cells: float, energy: float) -> GridLight:
 	l.radius = radius_cells * _cell
 	var mat := ShaderMaterial.new()
 	mat.shader = LIGHT_SHADER
+	apply_march_params(mat)
+	l.material = mat
+	_root.add_child(l)
+	lights.append(l)
+	return l
+
+
+## 把阴影步进要用的参数（墙遮罩、烟、步长……）设到材质上。光源和玩家视野（fov.gd）共用
+func apply_march_params(mat: ShaderMaterial) -> void:
 	mat.set_shader_parameter("wall_mask", _mask_tex)
 	mat.set_shader_parameter("wall_mask_hard", _mask_tex)
 	mat.set_shader_parameter("map_px", Vector2(_map_size) * _cell)
@@ -117,10 +126,16 @@ func add_light(col: Color, radius_cells: float, energy: float) -> GridLight:
 	mat.set_shader_parameter("smoke_mask", _smoke_tex)
 	mat.set_shader_parameter("smoke_k", SMOKE_K)
 	mat.set_shader_parameter("cell_px", _cell)
-	l.material = mat
-	_root.add_child(l)
-	lights.append(l)
-	return l
+
+
+## 光照缓冲的像素尺寸（视野缓冲用同样大小）
+func buffer_size() -> Vector2i:
+	return _sub.size
+
+
+## 合成材质（fov.gd 往里面加视野和记忆）
+func composite_material() -> ShaderMaterial:
+	return _composite_mat
 
 
 ## 某一格变成墙 / 不再是墙之后调用：重画这一格和周围 8 格的遮罩（inset 取决于邻居）

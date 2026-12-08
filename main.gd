@@ -21,6 +21,7 @@ const LavaView = preload("res://lava_view.gd")
 const LightSystem = preload("res://light_system.gd")
 const GridLight = preload("res://grid_light.gd")
 const Smoke = preload("res://smoke.gd")
+const Fov = preload("res://fov.gd")
 
 const CELL := 28.0
 const FONT_SIZE := 26
@@ -88,6 +89,7 @@ var shake_left := 0.0
 
 var lights: LightSystem
 var smoke: Smoke                    # 烟雾（smoke.gd）：挡光、挡视线
+var fov: Fov                        # 玩家视野和地图记忆（fov.gd），O 键开关
 var smoke_bombs := SMOKE_BOMBS
 var map_rows: Array = []            # Array[String]，地图画面用的数据（所有 MapView 共用这一份）
 var map_views: Array = []           # [MapView]，按 MAP_CHUNK 切块
@@ -120,6 +122,7 @@ class Mage:
 	var charge_light: GridLight     # 蓄力光，跟着这个法师
 	var charge_t := 0.0
 	var next := "fire"              # 下一招："fire" 火球 / "bolt" 闪电，轮流使用
+	var seen := true                # 玩家现在看不看得见它（画面用，带一点滞后防闪烁）
 
 const MAGE_COLOR := Color(1.0, 0.48, 0.42)
 const CAST_GAP := 0.18              # 几个法师同一回合出手时，前一个放完到下一个开始的停顿（秒）
@@ -199,6 +202,10 @@ func _ready() -> void:
 	fx_root.position = world_origin
 	fx_layer.add_child(fx_root)
 
+	fov = Fov.new()
+	add_child(fov)                  # 在 lights 之后：每帧在它之后更新
+	fov.setup(lights, world, map_size, CELL)
+
 	# 地图切块画：地形改变时只重画所在的那一块
 	for cy in range(0, map_size.y, MAP_CHUNK.y):
 		for cx in range(0, map_size.x, MAP_CHUNK.x):
@@ -214,6 +221,7 @@ func _ready() -> void:
 	_build_lava()
 	smoke = Smoke.new()
 	smoke.setup(map_size, CELL, _is_wall, lights)
+	smoke.material.set_shader_parameter("view_buf", fov.view_buffer)
 	fx_root.add_child(smoke)        # 在河、岩浆之上；之后加的 @ 轮廓在烟之上，方便在烟里找到自己
 
 	for lc in light_cells:
@@ -253,6 +261,8 @@ func _ready() -> void:
 	lantern.follow = player
 	lantern.follow_offset = Vector2(CELL, CELL) * 0.5
 	lantern.enabled = false
+	fov.viewer = player
+	fov.viewer_offset = Vector2(CELL, CELL) * 0.5
 
 	_build_hud()
 	_reset()
@@ -341,6 +351,7 @@ func _build_river() -> void:
 	wv.cell = CELL
 	wv.font_size = FONT_SIZE
 	wv.light_buffer = lights.light_buffer
+	wv.view_buffer = fov.view_buffer
 	wv.ambient = AMBIENT
 	fx_root.add_child(wv)
 
@@ -361,7 +372,7 @@ func _build_lava() -> void:
 	lv.cells = lava.keys()
 	lv.cell = CELL
 	lv.font_size = FONT_SIZE
-	lv.material = add_mat
+	lv.material = fov.masked_add_material()
 	fx_root.add_child(lv)
 
 	for spot in _liquid_light_spots(lava, LAVA_LIGHT_SPACING):
@@ -437,9 +448,10 @@ func _build_hud() -> void:
 
 
 func _update_hud() -> void:
-	hud.text = "方向键/WASD 移动   空格 等待   F 烟雾弹[%d]   L 提灯[%s]   M 平滑移动[%s]   K 柔和阴影[%s]   V 法师视野[%s]" % [
+	hud.text = "方向键/WASD 移动   空格 等待   F 烟雾弹[%d]   L 提灯[%s]   O 视野[%s]   M 平滑移动[%s]   K 柔和阴影[%s]   V 法师视野[%s]" % [
 		smoke_bombs,
 		"开" if lantern.enabled else "关",
+		"开" if fov.enabled else "关",
 		"开" if smooth_move else "关",
 		"开" if lights.soft else "关",
 		"开" if vision_on else "关",
@@ -461,6 +473,7 @@ func _reset() -> void:
 	has_queued = false
 	smoke_bombs = SMOKE_BOMBS
 	smoke.clear()
+	fov.forget()
 	for m in mages:
 		_respawn_mage(m)
 	cast_queue.clear()
@@ -519,6 +532,7 @@ func _process(delta: float) -> void:
 		fireball_light.energy = 1.8 * (1.0 + 0.12 * sin(t * 31.0) + 0.08 * sin(t * 17.0))
 
 	_update_bolt(delta)
+	_update_mage_visibility(delta)
 
 	# 画面震动
 	if shake_left > 0.0:
@@ -614,6 +628,9 @@ func _unhandled_input(event) -> void:
 		_update_hud()
 	elif k == KEY_F:
 		throw_smoke()
+	elif k == KEY_O:
+		fov.enabled = not fov.enabled
+		_update_hud()
 	elif k == KEY_V:
 		vision_on = not vision_on
 		vision_view.visible = vision_on
@@ -795,6 +812,36 @@ func _cast_done() -> void:
 
 
 # ---------------------------------------------------------------- 潜行
+
+## 法师在不在玩家眼里：和"法师看你"同一条规则——在你的视线内、它那一格够亮（STEALTH_LIT），或者贴身。
+## 视野关掉时总是看得见。只影响画面（逻辑里没有东西依赖玩家看没看见），加 0.04 的滞后防止火光闪烁时一闪一闪。
+func _update_mage_visibility(delta: float) -> void:
+	for m in mages:
+		if not fov.enabled or _near(m, player_cell):
+			m.seen = true
+		elif not _los(player_cell, m.cell):
+			m.seen = false
+		else:
+			var lum := _lum_from_player(m.cell)
+			if lum >= STEALTH_LIT:
+				m.seen = true
+			elif lum < STEALTH_LIT - 0.04:
+				m.seen = false
+		m.glyph.modulate.a = move_toward(m.glyph.modulate.a, 1.0 if m.seen else 0.0, delta * 8.0)
+
+
+## 格子 c 中心的亮度，提灯按玩家现在的逻辑位置算（衰减 + 穿过墙和烟）
+func _lum_from_player(c: Vector2i) -> float:
+	var p := _cell_center(c)
+	var col := lights.light_at(p, false, true, lantern)
+	if lantern.enabled:
+		var pc := _cell_center(player_cell)
+		var d := p.distance_to(pc)
+		if d < lantern.radius:
+			var f: float = lights._falloff.sample(d / lantern.radius).a * lantern.energy * lights.ray_transmittance(p, pc)
+			col += lantern.color * f
+	return 0.3 * col.r + 0.59 * col.g + 0.11 * col.b
+
 
 ## 格子 c 是否在法师 m 的视线内（距离 + 视线，不管亮不亮）
 func _in_mage_sight(m: Mage, c: Vector2i) -> bool:
@@ -1081,7 +1128,7 @@ func _build_bolt_lines() -> void:
 			ln.joint_mode = Line2D.LINE_JOINT_ROUND
 			ln.begin_cap_mode = Line2D.LINE_CAP_ROUND
 			ln.end_cap_mode = Line2D.LINE_CAP_ROUND
-			ln.material = add_mat
+			ln.material = fov.masked_add_material()
 			fx_root.add_child(ln)
 			bolt_lines.append(ln)
 

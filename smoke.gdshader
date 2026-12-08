@@ -5,6 +5,7 @@ shader_type canvas_item;
 
 uniform sampler2D density_tex : filter_linear, repeat_disable;  // 每格一个像素的浓度（画面用，已平滑过渡）
 uniform sampler2D light_buf : filter_linear;                    // LightSystem.light_buffer
+uniform sampler2D view_buf : filter_linear;                     // 玩家视野（fov.gd）：R = 只算墙的可见度
 uniform vec3 ambient;
 uniform vec2 map_px;
 uniform float cell_px = 28.0;
@@ -52,7 +53,8 @@ void fragment() {
 	float warp = fbm(p * 0.5 - drift * 0.7);
 	float n = fbm(p * 0.8 + drift + vec2(warp * 1.5, -warp));
 	float puff = d * (0.55 + 0.9 * n);
-	float a = smoothstep(0.04, 0.4, puff) * 0.93;
+	// 视野外不画。用只算墙的可见度：站在烟外看得见整团烟（烟后面的东西才被挡住）
+	float a = smoothstep(0.04, 0.4, puff) * 0.93 * smoothstep(0.35, 0.65, texture(view_buf, SCREEN_UV).r);
 	// 厚的地方亮、缝隙暗，看起来有体积
 	float shade = mix(0.55, 1.15, smoothstep(0.3, 0.8, n));
 	// 光照缓冲里烟内部的光已经被烟挡暗了。烟本身应该被附近的光照亮（散射），
