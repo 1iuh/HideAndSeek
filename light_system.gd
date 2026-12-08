@@ -9,7 +9,9 @@ extends Node
 ##      光源 shader 从像素朝光源步进采样它，碰到墙就变暗。地形改变时调用 update_cell() 更新遮罩。
 ##   3. 合成：world 之上一层全屏 ColorRect（light_composite.gdshader）：画面 × (环境光 + 光照缓冲)。
 ##      在它之后的 CanvasLayer（fx、HUD）不受光照影响。
-##   4. 游戏逻辑用同一套判定：ray_clear() 在 CPU 上用和 shader 完全相同的采样点读同一张遮罩，
+##   3.5 烟：smoke_mask 是每格一个像素的烟浓度图（0~1，双线性采样）。光步进时把沿途浓度累加，
+##      最后乘 exp(-SMOKE_K × 光学厚度)。烟由 smoke.gd 模拟，每回合调用 set_smoke() 更新。
+##   4. 游戏逻辑用同一套判定：ray_transmittance() 在 CPU 上用和 shader 完全相同的采样点读同样的遮罩，
 ##      light_at() 用同一条衰减曲线把光叠起来。所以"法师看不看得见你"、"这一格有多亮"
 ##      和画面上的光影是一致的（以硬阴影为准；柔和阴影只是在边界两侧晕开几个像素）。
 
@@ -22,6 +24,8 @@ const STEP_PX := 3.0                # 阴影步进距离（像素），shader �
 ## 采样点读遮罩前加的一个很小、不整齐的偏移（像素）。格子中心、墙的位置都是整齐的数，
 ## 不加的话采样点经常正好落在遮罩像素的边界上，GPU（32 位浮点）和 CPU（64 位）取整会不一样。
 const EDGE_BIAS := 0.0137
+const SMOKE_K := 1.5                # 穿过一格满浓度的烟，光学厚度是多少（光剩 e^-1.5 ≈ 22%）
+const SIGHT_MIN := 0.5              # 视线判定：光穿过墙和烟后剩下不到这么多，就算看不见
 
 var ambient := Color(0.1, 0.1, 0.1)
 var soft := true                    # 柔和阴影（K 键切换）
@@ -43,6 +47,10 @@ var _mask_tex: ImageTexture
 var _mask_bytes: PackedByteArray    # 遮罩的 CPU 副本（R8，一个字节一个像素），ray_clear() 读它
 var _mask_w := 0
 var _mask_h := 0
+var _smoke_img: Image               # 每格一个像素的烟浓度（R8）
+var _smoke_tex: ImageTexture
+var _smoke_bytes: PackedByteArray   # 烟浓度的 CPU 副本，和上传给 GPU 的是同一份数据
+var _smoke_any := false             # 没有烟时 CPU 跳过烟的采样
 
 
 ## composite_layer：合成层的 CanvasLayer 序号，要比 world 高、比 fx/HUD 低
@@ -76,6 +84,10 @@ func setup(world: Node2D, map_size: Vector2i, cell: float, is_wall: Callable, in
 	_mask_tex = ImageTexture.create_from_image(_mask_img)
 	_mask_bytes = _mask_img.get_data()
 
+	_smoke_img = Image.create(map_size.x, map_size.y, false, Image.FORMAT_R8)
+	_smoke_tex = ImageTexture.create_from_image(_smoke_img)
+	_smoke_bytes = _smoke_img.get_data()
+
 	var layer := CanvasLayer.new()
 	layer.layer = composite_layer
 	add_child(layer)
@@ -102,6 +114,9 @@ func add_light(col: Color, radius_cells: float, energy: float) -> GridLight:
 	mat.set_shader_parameter("map_px", Vector2(_map_size) * _cell)
 	mat.set_shader_parameter("step_px", STEP_PX)
 	mat.set_shader_parameter("edge_bias", EDGE_BIAS)
+	mat.set_shader_parameter("smoke_mask", _smoke_tex)
+	mat.set_shader_parameter("smoke_k", SMOKE_K)
+	mat.set_shader_parameter("cell_px", _cell)
 	l.material = mat
 	_root.add_child(l)
 	lights.append(l)
@@ -119,17 +134,60 @@ func update_cell(p: Vector2i) -> void:
 	_mask_bytes = _mask_img.get_data()
 
 
-## 光能不能从 source 直线照到 target（world 像素坐标）。
+## 更新烟浓度（每格一个值，按 y * 宽 + x 排列，0~1）。GPU 和 CPU 用的是同一份量化后的字节。
+func set_smoke(density: PackedFloat32Array) -> void:
+	_smoke_any = false
+	for i in density.size():
+		var b := clampi(roundi(density[i] * 255.0), 0, 255)
+		_smoke_bytes[i] = b
+		if b > 0:
+			_smoke_any = true
+	_smoke_img.set_data(_map_size.x, _map_size.y, false, Image.FORMAT_R8, _smoke_bytes)
+	_smoke_tex.update(_smoke_img)
+
+
+## 从 source 照到 target（world 像素坐标）的光还剩多少（0~1）：撞墙 = 0，否则 = exp(-SMOKE_K × 烟的光学厚度)。
 ## 和 light.gdshader 的硬阴影逐点一致：从 target 出发朝 source 走 n = ceil(距离 / STEP_PX) 步，
-## 采样点是 target + d * i / n（i = 0..n-1，不含 source 本身），加 EDGE_BIAS 后最近邻读遮罩，>= 0.5 算墙，地图外算墙。
+## 采样点是 target + d * i / n（i = 0..n-1，不含 source 本身）；
+## 墙：加 EDGE_BIAS 后最近邻读遮罩，>= 0.5 算墙，地图外算墙；烟：双线性读浓度，和 GPU 的 filter_linear 一样。
 ## 注意方向：target 是"被照的点"，source 是"光源 / 观察者"。
-func ray_clear(target: Vector2, source: Vector2) -> bool:
+func ray_transmittance(target: Vector2, source: Vector2) -> float:
 	var d := source - target
 	var n := int(ceil(d.length() / STEP_PX))
+	if n == 0:
+		return 1.0
+	var smoke := 0.0
 	for i in n:
-		if _mask_at(target + d * (float(i) / float(n))):
-			return false
-	return true
+		var q := target + d * (float(i) / float(n))
+		if _mask_at(q):
+			return 0.0
+		if _smoke_any:
+			smoke += _smoke_at(q)
+	return exp(-SMOKE_K * smoke * (d.length() / float(n)) / _cell)
+
+
+## 视线：光穿过墙和烟之后还剩 SIGHT_MIN 以上
+func ray_clear(target: Vector2, source: Vector2) -> bool:
+	return ray_transmittance(target, source) >= SIGHT_MIN
+
+
+## 双线性读烟浓度，和 GPU 采样 smoke_mask（filter_linear，边缘 clamp）一致
+func _smoke_at(q: Vector2) -> float:
+	var x := q.x / _cell - 0.5
+	var y := q.y / _cell - 0.5
+	var x0 := floori(x)
+	var y0 := floori(y)
+	var fx := x - x0
+	var fy := y - y0
+	var w := _map_size.x
+	var h := _map_size.y
+	var xa := clampi(x0, 0, w - 1)
+	var xb := clampi(x0 + 1, 0, w - 1)
+	var ya := clampi(y0, 0, h - 1)
+	var yb := clampi(y0 + 1, 0, h - 1)
+	var top := lerpf(_smoke_bytes[ya * w + xa], _smoke_bytes[ya * w + xb], fx)
+	var bot := lerpf(_smoke_bytes[yb * w + xa], _smoke_bytes[yb * w + xb], fx)
+	return lerpf(top, bot, fy) / 255.0
 
 
 func _mask_at(q: Vector2) -> bool:
@@ -141,7 +199,7 @@ func _mask_at(q: Vector2) -> bool:
 
 
 ## 某一点（world 像素坐标）实际受到的光，也就是合成时乘到画面上的那个值：
-## 每盏灯 = 颜色 × 亮度 × 衰减（和光照纹理同一条 Gradient）× 是否被墙挡（ray_clear）。
+## 每盏灯 = 颜色 × 亮度 × 衰减（和光照纹理同一条 Gradient）× 穿过墙和烟后剩下的比例（ray_transmittance）。
 ## sources_only：只算 is_source 的灯（河的反射光不算）；with_ambient：加上环境光；
 ## exclude：不算这一盏（比如算"站到这里会不会被看见"时，先不算玩家自己的提灯）。
 func light_at(p: Vector2, sources_only := false, with_ambient := true, exclude: GridLight = null) -> Color:
@@ -158,8 +216,10 @@ func light_at(p: Vector2, sources_only := false, with_ambient := true, exclude: 
 		var f := _falloff.sample(d / l.radius).a * l.energy
 		if f <= 0.0:
 			continue
-		if l.shadows and not ray_clear(p, l.position):
-			continue
+		if l.shadows:
+			f *= ray_transmittance(p, l.position)
+			if f <= 0.0:
+				continue
 		sum.r += l.color.r * f
 		sum.g += l.color.g * f
 		sum.b += l.color.b * f

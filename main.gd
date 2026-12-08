@@ -20,6 +20,7 @@ const WaterView = preload("res://water_view.gd")
 const LavaView = preload("res://lava_view.gd")
 const LightSystem = preload("res://light_system.gd")
 const GridLight = preload("res://grid_light.gd")
+const Smoke = preload("res://smoke.gd")
 
 const CELL := 28.0
 const FONT_SIZE := 26
@@ -31,6 +32,7 @@ const ENEMY_RANGE := 10.0
 const STEALTH_LIT := 0.3            # 潜行：你所在格的光照亮度低于这个值，法师就看不见你（贴身除外）
 const MARKER_MAX_ALPHA := 0.45      # 全黑时 @ 轮廓的不透明度
 const MARKER_FADE_LUM := 0.6        # 光照亮度到这个值时，@ 轮廓完全消失
+const SMOKE_BOMBS := 3              # 每局几颗烟雾弹
 const FIREBALL_SPEED := 8.0         # 格/秒
 const PLAYER_MAX_HP := 10
 const GOD_MODE := true             # 无敌：受到攻击不扣血，方便看效果
@@ -49,7 +51,7 @@ const LAVA_LIGHT_SPACING := 2
 const MAP := [
 	"############################################",
 	"#.........#..............#.................#",
-	"#.........#..............#.................#",
+	"#.........#.E............#.................#",
 	"#...T.....#....#....#....#.....######......#",
 	"#.........#..............#.....#....#......#",
 	"#.........................T....#..B.#......#",
@@ -85,6 +87,8 @@ var t := 0.0
 var shake_left := 0.0
 
 var lights: LightSystem
+var smoke: Smoke                    # 烟雾（smoke.gd）：挡光、挡视线
+var smoke_bombs := SMOKE_BOMBS
 var map_rows: Array = []            # Array[String]，地图画面用的数据（所有 MapView 共用这一份）
 var map_views: Array = []           # [MapView]，按 MAP_CHUNK 切块
 var flickers: Array = []            # [{light, energy, pos, seed, calm}]
@@ -103,21 +107,28 @@ var moving := false
 var has_queued := false
 var queued := Vector2i.ZERO
 
-# 敌人
-var enemy: Glyph
-var enemy_spawn := Vector2i.ZERO
-var enemy_cell := Vector2i.ZERO
-var enemy_hp := 3
-var enemy_alive := true
-var enemy_charging := false
-var enemy_cd := 0
-var enemy_respawn := 0
-var charge_light: GridLight
-var charge_t := 0.0
-var enemy_next := "fire"           # 下一招："fire" 火球 / "bolt" 闪电，轮流使用
+# 敌人：地图上每个 E 一个法师，各自有自己的状态
+class Mage:
+	var glyph: Glyph
+	var spawn := Vector2i.ZERO
+	var cell := Vector2i.ZERO
+	var hp := 3
+	var alive := true
+	var charging := false
+	var cd := 0
+	var respawn := 0
+	var charge_light: GridLight     # 蓄力光，跟着这个法师
+	var charge_t := 0.0
+	var next := "fire"              # 下一招："fire" 火球 / "bolt" 闪电，轮流使用
+
+const MAGE_COLOR := Color(1.0, 0.48, 0.42)
+const CAST_GAP := 0.18              # 几个法师同一回合出手时，前一个放完到下一个开始的停顿（秒）
+
+var mages: Array[Mage] = []
+var cast_queue: Array = []          # 这一回合要放的法术 [[Mage, "fire"/"bolt"]]，一个放完再放下一个
 
 # 火球
-var busy := false                   # 火球在飞时不接受输入
+var busy := false                   # 法术在播放时不接受输入
 var fireball_light: GridLight
 
 # HUD
@@ -147,6 +158,7 @@ func _ready() -> void:
 	map_size = Vector2i(MAP[0].length(), MAP.size())
 	var clean := map_rows
 	var light_cells: Array = []
+	var mage_spawns: Array[Vector2i] = []
 	for y in MAP.size():
 		var row: String = MAP[y]
 		var out := ""
@@ -158,7 +170,7 @@ func _ready() -> void:
 			elif c == "@":
 				player_spawn = p
 			elif c == "E":
-				enemy_spawn = p
+				mage_spawns.append(p)
 			elif c == "T" or c == "B":
 				light_cells.append([p, c])
 			elif c == "~":
@@ -200,6 +212,9 @@ func _ready() -> void:
 
 	_build_river()
 	_build_lava()
+	smoke = Smoke.new()
+	smoke.setup(map_size, CELL, _is_wall, lights)
+	fx_root.add_child(smoke)        # 在河、岩浆之上；之后加的 @ 轮廓在烟之上，方便在烟里找到自己
 
 	for lc in light_cells:
 		var p: Vector2i = lc[0]
@@ -209,12 +224,16 @@ func _ready() -> void:
 			_add_static_light(p, Color(0.38, 0.6, 1.0), 6.0, 1.3, true, Color(0.7, 0.8, 1.0))
 
 	# 敌人
-	enemy = _make_glyph("M", Color(1.0, 0.48, 0.42))
-	world.add_child(enemy)
-	charge_light = _make_light(Color(1.0, 0.33, 0.14), 2.5, 0.0)
-	charge_light.follow = enemy
-	charge_light.follow_offset = Vector2(CELL, CELL) * 0.5
-	charge_light.enabled = false
+	for sp in mage_spawns:
+		var m := Mage.new()
+		m.spawn = sp
+		m.glyph = _make_glyph("M", MAGE_COLOR)
+		world.add_child(m.glyph)
+		m.charge_light = _make_light(Color(1.0, 0.33, 0.14), 2.5, 0.0)
+		m.charge_light.follow = m.glyph
+		m.charge_light.follow_offset = Vector2(CELL, CELL) * 0.5
+		m.charge_light.enabled = false
+		mages.append(m)
 	vision_view = Node2D.new()
 	vision_view.visible = false
 	vision_view.draw.connect(_draw_vision)
@@ -306,6 +325,8 @@ func set_wall(p: Vector2i, on: bool) -> void:
 		if mv.region.has_point(p):
 			mv.queue_redraw()
 	lights.update_cell(p)
+	if on:
+		smoke.clear_cell(p)
 	vision_dirty = true
 
 
@@ -416,7 +437,8 @@ func _build_hud() -> void:
 
 
 func _update_hud() -> void:
-	hud.text = "方向键/WASD 移动   空格 等待   L 提灯[%s]   M 平滑移动[%s]   K 柔和阴影[%s]   V 法师视野[%s]" % [
+	hud.text = "方向键/WASD 移动   空格 等待   F 烟雾弹[%d]   L 提灯[%s]   M 平滑移动[%s]   K 柔和阴影[%s]   V 法师视野[%s]" % [
+		smoke_bombs,
 		"开" if lantern.enabled else "关",
 		"开" if smooth_move else "关",
 		"开" if lights.soft else "关",
@@ -437,23 +459,27 @@ func _reset() -> void:
 	player_dead = false
 	moving = false
 	has_queued = false
-	_respawn_enemy()
+	smoke_bombs = SMOKE_BOMBS
+	smoke.clear()
+	for m in mages:
+		_respawn_mage(m)
+	cast_queue.clear()
 	_update_hud()
 	bolt_t = -1.0
 	busy = false
-	_say("去找法师 M。它只看得见站在亮处的你：走暗处能摸到它身边，开提灯会暴露自己。")
+	_say("去找法师 M。它只看得见亮处的你：走暗处，或者按 F 扔烟雾弹挡住它的视线。开提灯会暴露自己。")
 
 
-func _respawn_enemy() -> void:
-	enemy_cell = enemy_spawn
-	enemy.position = Vector2(enemy_cell) * CELL
-	enemy.set_look("M", Color(1.0, 0.48, 0.42))
-	enemy_hp = 3
-	enemy_alive = true
-	enemy_charging = false
-	enemy_cd = 1
-	enemy_next = "fire"
-	charge_light.enabled = false
+func _respawn_mage(m: Mage) -> void:
+	m.cell = m.spawn
+	m.glyph.position = Vector2(m.cell) * CELL
+	m.glyph.set_look("M", MAGE_COLOR)
+	m.hp = 3
+	m.alive = true
+	m.charging = false
+	m.cd = 1
+	m.next = "fire"
+	m.charge_light.enabled = false
 	vision_dirty = true
 
 
@@ -481,11 +507,12 @@ func _process(delta: float) -> void:
 		ll.energy = LAVA_LIGHT_ENERGY * (0.85 + 0.15 * sin(t * 0.9 + lv["seed"]) + 0.1 * noise.get_noise_2d(t * 0.7, lv["seed"]))
 
 	# 法师蓄力：红光慢慢变大、跳动
-	if enemy_charging:
-		charge_t += delta
-		var a: float = min(1.0, charge_t / 0.4)
-		charge_light.energy = (0.9 + 0.3 * sin(t * 13.0)) * a
-		charge_light.radius = (1.8 + 1.2 * a + 0.25 * sin(t * 11.0)) * CELL
+	for m in mages:
+		if m.charge_light.enabled:
+			m.charge_t += delta
+			var a: float = min(1.0, m.charge_t / 0.4)
+			m.charge_light.energy = (0.9 + 0.3 * sin(t * 13.0)) * a
+			m.charge_light.radius = (1.8 + 1.2 * a + 0.25 * sin(t * 11.0)) * CELL
 
 	# 火球本身闪烁
 	if is_instance_valid(fireball_light):
@@ -514,7 +541,7 @@ func _update_light_label() -> void:
 	_update_player_marker(lum)
 	var word := "漆黑" if lum < 0.2 else ("昏暗" if lum < STEALTH_LIT else "明亮")
 	var status := ""
-	if enemy_alive and _in_mage_sight(player_cell):
+	if mages.any(func(m: Mage): return m.alive and _in_mage_sight(m, player_cell)):
 		status = "  · 法师看得见你！" if _mage_sees_player() else "  · 藏在暗处"
 	light_label.text = "光照 %.2f（%s）%s" % [lum, word, status]
 	light_label.add_theme_color_override("font_color",
@@ -527,19 +554,24 @@ func _update_player_marker(lum: float) -> void:
 	player_marker.modulate.a = MARKER_MAX_ALPHA * clampf(1.0 - lum / MARKER_FADE_LUM, 0.0, 1.0)
 
 
-## 法师视野：范围内每一格用和敌人 AI 完全相同的判定。
-## [格子, 站这里会不会被发现]；提灯开着时你走到哪亮到哪，所以视线内都会被发现
+## 法师视野：范围内每一格用和敌人 AI 完全相同的判定，所有活着的法师合在一起。
+## [格子, 站这里会不会被（任一法师）发现]；提灯开着时你走到哪亮到哪，所以视线内都会被发现
 func _compute_vision() -> void:
 	vision_dirty = false
 	vision_cells.clear()
+	var seen := {}                  # Vector2i -> 会不会被发现
 	var r := ceili(ENEMY_RANGE)
-	for y in range(enemy_cell.y - r, enemy_cell.y + r + 1):
-		for x in range(enemy_cell.x - r, enemy_cell.x + r + 1):
-			var c := Vector2i(x, y)
-			if _is_wall(c) or not _in_mage_sight(c):
-				continue
-			var near := absi(c.x - enemy_cell.x) <= 1 and absi(c.y - enemy_cell.y) <= 1
-			vision_cells.append([c, near or _cell_lum(c, true) >= STEALTH_LIT])
+	for m in mages:
+		if not m.alive:
+			continue
+		for y in range(m.cell.y - r, m.cell.y + r + 1):
+			for x in range(m.cell.x - r, m.cell.x + r + 1):
+				var c := Vector2i(x, y)
+				if seen.get(c, false) or _is_wall(c) or not _in_mage_sight(m, c):
+					continue
+				seen[c] = _near(m, c) or _cell_lum(c, true) >= STEALTH_LIT
+	for c in seen:
+		vision_cells.append([c, seen[c]])
 	vision_view.queue_redraw()
 
 
@@ -580,6 +612,8 @@ func _unhandled_input(event) -> void:
 	elif k == KEY_K:
 		lights.soft = not lights.soft
 		_update_hud()
+	elif k == KEY_F:
+		throw_smoke()
 	elif k == KEY_V:
 		vision_on = not vision_on
 		vision_view.visible = vision_on
@@ -600,8 +634,9 @@ func act(d: Vector2i) -> void:
 		return
 	if d != Vector2i.ZERO:
 		var n := player_cell + d
-		if enemy_alive and n == enemy_cell:
-			_hit_enemy()
+		var target := _mage_at(n)
+		if target:
+			_hit_mage(target)
 		elif _is_wall(n):
 			return
 		elif water.has(n):
@@ -612,6 +647,29 @@ func act(d: Vector2i) -> void:
 			return
 		else:
 			_move_player(n)
+	_end_turn()
+
+
+## 在脚下扔一颗烟雾弹（算一回合）
+func throw_smoke() -> void:
+	if player_dead:
+		_reset()
+		return
+	if busy or moving:
+		return
+	if smoke_bombs <= 0:
+		_say("烟雾弹用完了。")
+		return
+	smoke_bombs -= 1
+	smoke.emit(player_cell)
+	_update_hud()
+	_say("你在脚下摔碎一颗烟雾弹，浓烟滚滚冒了出来。")
+	_end_turn()
+
+
+## 玩家行动之后：烟先扩散一回合，再轮到敌人（所以敌人看到的是新的烟）
+func _end_turn() -> void:
+	smoke.step_turn()
 	_enemy_turn()
 
 
@@ -635,79 +693,131 @@ func _on_move_done() -> void:
 		act(queued)
 
 
-func _hit_enemy() -> void:
-	enemy_hp -= 1
-	_flash(enemy, Color.WHITE, Color(1.0, 0.48, 0.42), 0.16)
-	_burst(Vector2(enemy_cell) * CELL + Vector2(CELL, CELL) * 0.5, 12, Color(1.0, 0.95, 0.85), 90.0)
-	if enemy_hp <= 0:
-		enemy_alive = false
-		enemy_charging = false
-		charge_light.enabled = false
-		enemy_respawn = 12
-		enemy.set_look("%", Color(0.48, 0.23, 0.19))
+func _mage_at(c: Vector2i) -> Mage:
+	for m in mages:
+		if m.alive and m.cell == c:
+			return m
+	return null
+
+
+func _hit_mage(m: Mage) -> void:
+	m.hp -= 1
+	_flash(m.glyph, Color.WHITE, MAGE_COLOR, 0.16)
+	_burst(_cell_center(m.cell), 12, Color(1.0, 0.95, 0.85), 90.0)
+	if m.hp <= 0:
+		m.alive = false
+		m.charging = false
+		m.charge_light.enabled = false
+		m.respawn = 12
+		m.glyph.set_look("%", Color(0.48, 0.23, 0.19))
 		_say("你击倒了法师。它过一会儿会再出现。")
-	elif enemy_charging:
-		enemy_charging = false
-		charge_light.enabled = false
-		enemy_cd = 1
+	elif m.charging:
+		m.charging = false
+		m.charge_light.enabled = false
+		m.cd = 1
 		_say("你打断了法师的吟唱！")
 	else:
-		_say("你击中了法师（剩余 %d）。" % enemy_hp)
+		_say("你击中了法师（剩余 %d）。" % m.hp)
 
 
+## 所有法师依次行动（逻辑上同一时刻决定）；要放的法术进 cast_queue，画面上一个放完再放下一个。
+## 同一回合几个法师都有话说时，只显示最要紧的一句。
 func _enemy_turn() -> void:
-	if not enemy_alive:
-		enemy_respawn -= 1
-		if enemy_respawn <= 0 and Vector2(player_cell - enemy_spawn).length() > 5.0:
-			_respawn_enemy()
-			_say("法师又出现了。")
-		return
-	if enemy_cd > 0:
-		enemy_cd -= 1
-	var see := _mage_sees_player()
-	if enemy_charging:
-		if see:
-			enemy_charging = false
-			charge_light.enabled = false
-			enemy_cd = 1
-			if enemy_next == "fire":
-				_fire()
-				enemy_next = "bolt"
-			else:
-				_cast_bolt()
-				enemy_next = "fire"
-		else:
-			_say("法师举着火球，等你露头……" if enemy_next == "fire" else "法师手上电光噼啪作响，等你露头……")
-		vision_dirty = true
-		return
+	var best := [-1, ""]            # [优先级, 消息]
+	for m in mages:
+		var r := _mage_turn(m)
+		if r[0] > best[0]:
+			best = r
 	vision_dirty = true             # 光会变（法术、火把闪烁），每回合刷新一次视野图
-	if see and enemy_cd == 0:
-		enemy_charging = true
-		charge_t = 0.0
-		charge_light.energy = 0.0
+	if best[0] >= 0:
+		_say(best[1])
+	if not cast_queue.is_empty():
+		_next_cast()
+
+
+## 一个法师的回合，返回 [优先级, 消息]（-1 = 没话说）
+func _mage_turn(m: Mage) -> Array:
+	if not m.alive:
+		m.respawn -= 1
+		if m.respawn <= 0 and Vector2(player_cell - m.spawn).length() > 5.0 and _mage_at(m.spawn) == null:
+			_respawn_mage(m)
+			return [1, "法师又出现了。"]
+		return [-1, ""]
+	if m.cd > 0:
+		m.cd -= 1
+	var see := _mage_sees(m)
+	if m.charging:
+		if see:
+			# 出手。蓄力光留着，轮到它放的时候才熄灭，所以看得出下一个是谁
+			m.charging = false
+			m.cd = 1
+			cast_queue.append([m, m.next])
+			m.next = "bolt" if m.next == "fire" else "fire"
+			return [-1, ""]
+		return [2, "法师举着火球，等你露头……" if m.next == "fire" else "法师手上电光噼啪作响，等你露头……"]
+	if see and m.cd == 0:
+		m.charging = true
+		m.charge_t = 0.0
+		m.charge_light.energy = 0.0
 		# 蓄力光的颜色提示下一招：红 = 火球，蓝 = 闪电
-		charge_light.color = Color(1.0, 0.33, 0.14) if enemy_next == "fire" else Color(0.45, 0.62, 1.0)
-		charge_light.enabled = true
-		_say("法师 M 发现你了，开始吟唱%s！躲到墙后或暗处，或者冲上去打断它。" % ("火球术" if enemy_next == "fire" else "闪电术"))
-	elif _in_mage_sight(player_cell) and not see:
-		_say("法师朝你这边看了看，没发现藏在暗处的你。")
+		m.charge_light.color = Color(1.0, 0.33, 0.14) if m.next == "fire" else Color(0.45, 0.62, 1.0)
+		m.charge_light.enabled = true
+		return [3, "法师 M 发现你了，开始吟唱%s！躲到墙后或暗处，或者冲上去打断它。" % ("火球术" if m.next == "fire" else "闪电术")]
+	if _in_mage_sight(m, player_cell):
+		return [0, "法师朝你这边看了看，没发现藏在暗处的你。"]
+	return [-1, ""]
+
+
+## 放队列里的下一个法术；放完（火球炸开 / 闪电熄灭）由 _cast_done 接着调用。队列空了才解除 busy
+func _next_cast() -> void:
+	if cast_queue.is_empty() or player_dead:
+		cast_queue.clear()
+		busy = false
+		return
+	busy = true
+	var c: Array = cast_queue.pop_front()
+	var m: Mage = c[0]
+	m.charge_light.enabled = false
+	var more := "（还有一个！）" if not cast_queue.is_empty() else ""
+	if c[1] == "fire":
+		_say("火球飞过来了！" + more)
+		_fire(m)
+	else:
+		_say("闪电劈了过来！" + more)
+		_cast_bolt(m)
+
+
+func _cast_done() -> void:
+	if cast_queue.is_empty():
+		busy = false
+	else:
+		get_tree().create_timer(CAST_GAP).timeout.connect(_next_cast)
 
 
 # ---------------------------------------------------------------- 潜行
 
-## 格子 c 是否在法师的视线内（距离 + 视线，不管亮不亮）
-func _in_mage_sight(c: Vector2i) -> bool:
-	return Vector2(c - enemy_cell).length() <= ENEMY_RANGE and _los(enemy_cell, c)
+## 格子 c 是否在法师 m 的视线内（距离 + 视线，不管亮不亮）
+func _in_mage_sight(m: Mage, c: Vector2i) -> bool:
+	return Vector2(c - m.cell).length() <= ENEMY_RANGE and _los(m.cell, c)
 
 
-## 法师能不能发现你：在视线内，并且你站的地方够亮（或者就贴在它身边）。
+func _near(m: Mage, c: Vector2i) -> bool:
+	return absi(c.x - m.cell.x) <= 1 and absi(c.y - m.cell.y) <= 1
+
+
+## 法师 m 能不能发现你：在视线内，并且你站的地方够亮（或者就贴在它身边）。
 ## 亮度用 _cell_lum，和画面上这一格中心的光照是同一个值。
-func _mage_sees_player() -> bool:
-	if not enemy_alive or not _in_mage_sight(player_cell):
+func _mage_sees(m: Mage) -> bool:
+	if not m.alive or not _in_mage_sight(m, player_cell):
 		return false
-	if absi(player_cell.x - enemy_cell.x) <= 1 and absi(player_cell.y - enemy_cell.y) <= 1:
+	if _near(m, player_cell):
 		return true                 # 贴身：再暗也会被发现
 	return _cell_lum(player_cell, true) >= STEALTH_LIT
+
+
+## 有没有任何一个法师看得见你
+func _mage_sees_player() -> bool:
+	return mages.any(_mage_sees)
 
 
 ## 一格中心的光照亮度（亮度 = 0.3R + 0.59G + 0.11B，含环境光）。
@@ -733,10 +843,9 @@ func _cell_center(p: Vector2i) -> Vector2:
 
 # ---------------------------------------------------------------- 火球
 
-func _fire() -> void:
+func _fire(m: Mage) -> void:
 	busy = true
-	_say("火球飞过来了！")
-	var from := Vector2(enemy_cell) * CELL + Vector2(CELL, CELL) * 0.5
+	var from := _cell_center(m.cell)
 	var to := Vector2(player_cell) * CELL + Vector2(CELL, CELL) * 0.5
 	var delay := (move_time if moving else 0.0) + 0.06   # 等玩家这一步走完再出手
 	get_tree().create_timer(delay).timeout.connect(func(): _spawn_fireball(from, to))
@@ -812,7 +921,7 @@ func _explode(fb: Node2D, trail: CPUParticles2D, pos: Vector2) -> void:
 		_hurt("火球", Color(1.0, 0.42, 0.24))
 	else:
 		_say("火球砸在墙上炸开了。")
-	busy = false
+	_cast_done()
 
 
 func _burst(pos: Vector2, count: int, col: Color, speed: float) -> void:
@@ -866,9 +975,9 @@ var bolt_lines: Array[Line2D] = []
 var bolt_regen := 0.0
 
 
-func _cast_bolt() -> void:
+func _cast_bolt(m: Mage) -> void:
 	busy = true
-	var from := Vector2(enemy_cell) * CELL + Vector2(CELL, CELL) * 0.5
+	var from := _cell_center(m.cell)
 	var to := Vector2(player_cell) * CELL + Vector2(CELL, CELL) * 0.5
 	var delay := (move_time if moving else 0.0) + 0.06
 	get_tree().create_timer(delay).timeout.connect(func(): _start_bolt(from, to))
@@ -918,7 +1027,7 @@ func _update_bolt(delta: float) -> void:
 		_clear_bolt_lines()
 		bolt_t = -1.0
 		lights.ambient = AMBIENT
-		busy = false
+		_cast_done()
 		return
 	var be := _bolt_envelope(a)
 	for l in bolt_lights:
