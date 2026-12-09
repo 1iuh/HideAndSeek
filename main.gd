@@ -188,7 +188,7 @@ func _ready() -> void:
 	world_origin = ((get_viewport_rect().size - Vector2(map_size) * CELL) * 0.5).floor()
 	world.position = world_origin
 
-	# 画布层次：world（默认层 0）→ 光照合成（1）→ fx 自发光特效（2）→ HUD（3）
+	# 画布层次：world（默认层 0）→ 光照合成（1）→ fx 自发光特效（2）→ 玩家视野（3，fov.gd）→ HUD（4）
 	lights = LightSystem.new()
 	add_child(lights)
 	lights.ambient = AMBIENT
@@ -204,7 +204,7 @@ func _ready() -> void:
 
 	fov = Fov.new()
 	add_child(fov)                  # 在 lights 之后：每帧在它之后更新
-	fov.setup(lights, world, map_size, CELL)
+	fov.setup(lights, world, map_size, CELL, 3)
 
 	# 地图切块画：地形改变时只重画所在的那一块
 	for cy in range(0, map_size.y, MAP_CHUNK.y):
@@ -221,7 +221,6 @@ func _ready() -> void:
 	_build_lava()
 	smoke = Smoke.new()
 	smoke.setup(map_size, CELL, _is_wall, lights)
-	smoke.material.set_shader_parameter("view_buf", fov.view_buffer)
 	fx_root.add_child(smoke)        # 在河、岩浆之上；之后加的 @ 轮廓在烟之上，方便在烟里找到自己
 
 	for lc in light_cells:
@@ -351,7 +350,6 @@ func _build_river() -> void:
 	wv.cell = CELL
 	wv.font_size = FONT_SIZE
 	wv.light_buffer = lights.light_buffer
-	wv.view_buffer = fov.view_buffer
 	wv.ambient = AMBIENT
 	fx_root.add_child(wv)
 
@@ -372,7 +370,7 @@ func _build_lava() -> void:
 	lv.cells = lava.keys()
 	lv.cell = CELL
 	lv.font_size = FONT_SIZE
-	lv.material = fov.masked_add_material()
+	lv.material = add_mat
 	fx_root.add_child(lv)
 
 	for spot in _liquid_light_spots(lava, LAVA_LIGHT_SPACING):
@@ -425,8 +423,8 @@ func _update_river(delta: float) -> void:
 
 
 func _build_hud() -> void:
-	var layer := CanvasLayer.new()   # 在光照合成层之上，不受光照影响
-	layer.layer = 3
+	var layer := CanvasLayer.new()   # 在视野层之上，不受光照和视野影响
+	layer.layer = 4
 	add_child(layer)
 	hud = Label.new()
 	hud.position = Vector2(16, 8)
@@ -813,13 +811,13 @@ func _cast_done() -> void:
 
 # ---------------------------------------------------------------- 潜行
 
-## 法师在不在玩家眼里：和"法师看你"同一条规则——在你的视线内、它那一格够亮（STEALTH_LIT），或者贴身。
+## 法师在不在玩家眼里：和"法师看你"同一条规则——在你的视野距离（Fov.RADIUS）和视线内、它那一格够亮（STEALTH_LIT），或者贴身。
 ## 视野关掉时总是看得见。只影响画面（逻辑里没有东西依赖玩家看没看见），加 0.04 的滞后防止火光闪烁时一闪一闪。
 func _update_mage_visibility(delta: float) -> void:
 	for m in mages:
 		if not fov.enabled or _near(m, player_cell):
 			m.seen = true
-		elif not _los(player_cell, m.cell):
+		elif Vector2(m.cell - player_cell).length() > Fov.RADIUS or not _los(player_cell, m.cell):
 			m.seen = false
 		else:
 			var lum := _lum_from_player(m.cell)
@@ -1128,7 +1126,7 @@ func _build_bolt_lines() -> void:
 			ln.joint_mode = Line2D.LINE_JOINT_ROUND
 			ln.begin_cap_mode = Line2D.LINE_CAP_ROUND
 			ln.end_cap_mode = Line2D.LINE_CAP_ROUND
-			ln.material = fov.masked_add_material()
+			ln.material = add_mat
 			fx_root.add_child(ln)
 			bolt_lines.append(ln)
 

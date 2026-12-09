@@ -43,6 +43,7 @@ func setup(map_size: Vector2i, cell: float, is_wall: Callable, lights) -> void:
 	_mat.set_shader_parameter("light_buf", lights.light_buffer)
 	_mat.set_shader_parameter("map_px", Vector2(map_size) * cell)
 	_mat.set_shader_parameter("cell_px", cell)
+	_mat.set_shader_parameter("canvas_size", lights.get_viewport().get_visible_rect().size)
 	material = _mat
 	visible = false
 

@@ -133,11 +133,6 @@ func buffer_size() -> Vector2i:
 	return _sub.size
 
 
-## 合成材质（fov.gd 往里面加视野和记忆）
-func composite_material() -> ShaderMaterial:
-	return _composite_mat
-
-
 ## 某一格变成墙 / 不再是墙之后调用：重画这一格和周围 8 格的遮罩（inset 取决于邻居）
 func update_cell(p: Vector2i) -> void:
 	for dy in range(-1, 2):

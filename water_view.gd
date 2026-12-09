@@ -11,7 +11,6 @@ const SHADER := """
 shader_type canvas_item;
 render_mode blend_add;
 uniform sampler2D light_buf : filter_linear;
-uniform sampler2D view_buf : filter_linear;  // 玩家视野（fov.gd），视野外不画
 uniform vec3 ambient;
 uniform float gain = 2.6;
 uniform vec3 tint = vec3(0.3, 0.6, 1.0);
@@ -21,8 +20,7 @@ void fragment() {
 	vec3 lc = texture(light_buf, SCREEN_UV).rgb;
 	float lum = dot(lc, vec3(0.3, 0.59, 0.11));
 	vec3 lit = mix(lc, tint * lum * 1.5, tint_mix) * gain + ambient;
-	float v = smoothstep(0.35, 0.65, texture(view_buf, SCREEN_UV).g);
-	COLOR = vec4(COLOR.rgb * lit * COLOR.a * v, 1.0);
+	COLOR = vec4(COLOR.rgb * lit * COLOR.a, 1.0);
 }
 """
 
@@ -30,7 +28,6 @@ var cells: Array = []        # Array[Vector2i]
 var cell := 28.0
 var font_size := 26
 var light_buffer: Texture2D  # LightSystem.light_buffer
-var view_buffer: Texture2D   # Fov.view_buffer
 var ambient := Color(0.1, 0.1, 0.1)
 var t := 0.0
 
@@ -41,7 +38,6 @@ func _ready() -> void:
 	var mat := ShaderMaterial.new()
 	mat.shader = sh
 	mat.set_shader_parameter("light_buf", light_buffer)
-	mat.set_shader_parameter("view_buf", view_buffer)
 	mat.set_shader_parameter("ambient", Vector3(ambient.r, ambient.g, ambient.b))
 	mat.set_shader_parameter("gain", GAIN)
 	mat.set_shader_parameter("tint", Vector3(TINT.r, TINT.g, TINT.b))

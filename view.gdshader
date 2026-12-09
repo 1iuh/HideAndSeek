@@ -16,6 +16,7 @@ uniform bool enabled = true;    // 关掉 = 全图可见
 uniform float step_px = 3.0;
 uniform float edge_bias = 0.0137;
 uniform float smoke_k = 1.5;
+uniform float radius_cells = 7.0;  // 视野距离（格）：格子中心在这个距离内算看得到，边缘前后各 0.75 格渐变
 
 varying vec2 wp;
 
@@ -39,8 +40,10 @@ void fragment() {
 		COLOR = vec4(1.0, 1.0, 0.0, 1.0);
 	} else {
 		vec2 d = center - wp;
-		int n = int(ceil(length(d) / step_px));
-		float vis = 1.0;
+		float dist = length(d) / cell_px;
+		float range = 1.0 - smoothstep(radius_cells - 0.75, radius_cells + 0.75, dist);
+		int n = range > 0.0 ? int(ceil(length(d) / step_px)) : 0;   // 超出距离：不用步进
+		float vis = range;
 		float smoke = 0.0;
 		for (int i = 0; i < n; i++) {
 			vec2 q = wp + d * (float(i) / float(n));
