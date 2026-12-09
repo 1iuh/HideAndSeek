@@ -15,9 +15,9 @@ extends Node
 ##      light_at() 用同一条衰减曲线把光叠起来。所以"法师看不看得见你"、"这一格有多亮"
 ##      和画面上的光影是一致的（以硬阴影为准；柔和阴影只是在边界两侧晕开几个像素）。
 
-const GridLight = preload("res://grid_light.gd")
-const LIGHT_SHADER = preload("res://light.gdshader")
-const COMPOSITE_SHADER = preload("res://light_composite.gdshader")
+const GridLight = preload("res://lighting/grid_light.gd")
+const LIGHT_SHADER = preload("res://lighting/light.gdshader")
+const COMPOSITE_SHADER = preload("res://lighting/light_composite.gdshader")
 const MASK_RES := 8                 # 遮罩：每格多少像素
 const BUFFER_SCALE := 0.5           # 光照缓冲的分辨率（相对屏幕）
 const STEP_PX := 3.0                # 阴影步进距离（像素），shader 和 ray_clear() 共用
@@ -37,6 +37,8 @@ var _cell := 28.0
 var _map_size := Vector2i.ZERO
 var _is_wall: Callable              # func(Vector2i) -> bool
 var _inset := 0.35                  # 墙朝向空地的一面向内缩多少格（让墙面也能被照亮）
+var _is_trunk: Callable             # func(Vector2i) -> bool：树，遮罩里只画中间一个圆（可以不传）
+var _trunk_radius := 0.33           # 树干半径（格）
 var _light_tex: GradientTexture2D   # 光源衰减纹理（径向渐变，宽高相等）
 var _falloff: Gradient              # 同一条衰减曲线，light_at() 在 CPU 上用
 var _sub: SubViewport
@@ -55,8 +57,10 @@ var _smoke_any := false             # 没有烟时 CPU 跳过烟的采样
 
 ## composite_layer：合成层的 CanvasLayer 序号，要比 world 高、比 fx/HUD 低
 func setup(world: Node2D, map_size: Vector2i, cell: float, is_wall: Callable, inset: float,
-		light_tex: GradientTexture2D, composite_layer: int) -> void:
+		light_tex: GradientTexture2D, composite_layer: int, is_trunk := Callable(), trunk_radius := 0.33) -> void:
 	_world = world
+	_is_trunk = is_trunk
+	_trunk_radius = trunk_radius
 	_map_size = map_size
 	_cell = cell
 	_is_wall = is_wall
@@ -241,6 +245,13 @@ func _paint_cell(p: Vector2i) -> void:
 	var r := Rect2i(p * MASK_RES, Vector2i(MASK_RES, MASK_RES))
 	_mask_img.fill_rect(r, Color.BLACK)
 	if not _is_wall.call(p):
+		if _is_trunk.is_valid() and _is_trunk.call(p):
+			# 树干：格子中间一个圆（按遮罩像素中心到格子中心的距离）
+			for j in MASK_RES:
+				for i in MASK_RES:
+					var o := (Vector2(i, j) + Vector2(0.5, 0.5)) / MASK_RES - Vector2(0.5, 0.5)
+					if o.length() <= _trunk_radius:
+						_mask_img.set_pixel(r.position.x + i, r.position.y + j, Color.WHITE)
 		return
 	var ins := roundi(_inset * MASK_RES)
 	var x0 := r.position.x

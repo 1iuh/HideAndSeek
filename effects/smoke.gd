@@ -8,7 +8,7 @@ extends Node2D
 ## 浓度每回合交给 LightSystem.set_smoke()，烟挡光、挡视线都在那边算（画面和逻辑用同一份数据）。
 ## 画面上的浓度（_shown）会在 0.3 秒左右平滑过渡到新值，只影响烟的样子，不影响挡光和视线。
 
-const SMOKE_SHADER = preload("res://smoke.gdshader")
+const SMOKE_SHADER = preload("res://effects/smoke.gdshader")
 const EMIT := 3.0                   # 冒烟格每回合增加的浓度
 const EMIT_TURNS := 4               # 一颗烟雾弹冒几回合
 const DIFFUSION := 0.2              # 每一小步的扩散速度（< 0.25 才稳定）

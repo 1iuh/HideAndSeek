@@ -9,9 +9,9 @@ extends Node
 ##
 ## 视野外看不到的是"东西"：法师只在你视线内并且够亮时才显示，见 main.gd 的 _update_mage_visibility。
 
-const VIEW_SHADER = preload("res://view.gdshader")
-const MEMORY_SHADER = preload("res://fov_memory.gdshader")
-const POST_SHADER = preload("res://fov_post.gdshader")
+const VIEW_SHADER = preload("res://fov/view.gdshader")
+const MEMORY_SHADER = preload("res://fov/fov_memory.gdshader")
+const POST_SHADER = preload("res://fov/fov_post.gdshader")
 const RADIUS := 7.0                 # 视野距离（格）。main.gd 判断看不看得见法师也用它
 const MEMORY_LIT := 0.0             # 一格要这么亮（含环境光）、并且在视野内，才会被记住；0 = 看到过就记住
 

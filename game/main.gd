@@ -1,40 +1,40 @@
 extends Node2D
-## ASCII 逐像素光照 + 火球法师演示（Godot 4.3+）
+## 游戏主体：搭建场景、回合和输入、法师 AI、潜行判定、受击。整个场景都在 _ready() 里用代码搭出来。
 ##
-## 光照（自己做的光照缓冲，见 light_system.gd，不用 Godot 的 2D 光源）：
-##   - 火把、水晶、火球、爆炸、闪电都是 GridLight，画进一张光照缓冲，最后整屏 画面 × (环境光 + 光照)
-##   - 阴影来自墙体遮罩：朝向地板的一面向内缩 0.35 格，这样墙的迎光面也能被照亮
-##   - 光源数量没有每个节点 16 盏的上限；地形改变用 set_wall()
-##   - 逻辑按格子走，画面用 Tween 平滑移动，所以光和影会从 @ 身上扫过去
+## 其它部分在各自的文件里：
+##   game/maps.gd          地图数据（N 键切换）
+##   game/spells.gd        火球、闪电的特效（放完回调 cast_done）
+##   game/glyph.gd         单个字符（@、M、*）
+##   lighting/             自己做的 2D 光照（光照缓冲、墙体遮罩、合成），不用 Godot 的 2D 光源
+##   fov/                  玩家视野和地图记忆
+##   terrain/              地图、河面、岩浆的画法
+##   effects/smoke.gd      烟雾（挡光、挡视线）
 ##
-## 敌人（法师 M）：
-##   - 看到你（视线不被墙挡、距离 ≤ 10）就开始蓄力一回合，手上亮起光（红 = 火球，蓝 = 闪电）
-##   - 下一回合还能看到你就出手，火球和闪电轮流用；看不到就举着法术等你露头
-##   - 撞它一下可以打断蓄力，撞三下击倒它
+## 逻辑按格子走，画面用 Tween 平滑移动。法师看不看得见你、你所在格多亮，
+## 用的都是 LightSystem 里和光照 shader 一致的判定（ray_transmittance / light_at）。
 ##
-## 操作：方向键 / WASD 移动，空格 原地等待，L 提灯，M 平滑移动，K 柔和阴影
+## 操作见 _unhandled_input 和 HUD（README 里有完整说明）。
 
-const MapView = preload("res://map_view.gd")
-const Glyph = preload("res://glyph.gd")
-const WaterView = preload("res://water_view.gd")
-const LavaView = preload("res://lava_view.gd")
-const LightSystem = preload("res://light_system.gd")
-const GridLight = preload("res://grid_light.gd")
-const Smoke = preload("res://smoke.gd")
-const Fov = preload("res://fov.gd")
+const Maps = preload("res://game/maps.gd")
+const Spells = preload("res://game/spells.gd")
+const Glyph = preload("res://game/glyph.gd")
+const LightSystem = preload("res://lighting/light_system.gd")
+const GridLight = preload("res://lighting/grid_light.gd")
+const Fov = preload("res://fov/fov.gd")
+const MapView = preload("res://terrain/map_view.gd")
+const WaterView = preload("res://terrain/water_view.gd")
+const LavaView = preload("res://terrain/lava_view.gd")
+const Smoke = preload("res://effects/smoke.gd")
 
 const CELL := 28.0
 const FONT_SIZE := 26
 const OCCLUDER_INSET := 0.35        # 墙的遮挡向内缩多少格
 const MAP_CHUNK := Vector2i(11, 7)  # 地图按这个大小切块画：地形改变时只重画所在的那一块
-const AMBIENT := Color(0.09, 0.09, 0.15)
-const FLOOR_BG := Color(0.18, 0.15, 0.125)
 const ENEMY_RANGE := 10.0
 const STEALTH_LIT := 0.3            # 潜行：你所在格的光照亮度低于这个值，法师就看不见你（贴身除外）
 const MARKER_MAX_ALPHA := 0.45      # 全黑时 @ 轮廓的不透明度
 const MARKER_FADE_LUM := 0.6        # 光照亮度到这个值时，@ 轮廓完全消失
 const SMOKE_BOMBS := 3              # 每局几颗烟雾弹
-const FIREBALL_SPEED := 8.0         # 格/秒
 const PLAYER_MAX_HP := 10
 const GOD_MODE := true             # 无敌：受到攻击不扣血，方便看效果
 const RIVER_TINT := Color(0.18, 0.45, 1.0)  # 河反射出去的光偏向这个颜色
@@ -48,31 +48,17 @@ const LAVA_LIGHT_RADIUS := 4.2      # 格
 const LAVA_LIGHT_ENERGY := 1.15
 const LAVA_LIGHT_SPACING := 2
 
-# "#" 墙  "." 地板  "@" 出生点  "T" 火把  "B" 蓝色水晶  "E" 法师  "~" 河水（不能走）  "=" 桥  "^" 岩浆（不能走）
-const MAP := [
-	"############################################",
-	"#.........#..............#.................#",
-	"#.........#.E............#.................#",
-	"#...T.....#....#....#....#.....######......#",
-	"#.........#..............#.....#....#......#",
-	"#.........................T....#..B.#......#",
-	"#.........#.......E......#.....#....#......#",
-	"#.........#....#....#....#.....##.###......#",
-	"#.........#..............#.................#",
-	"#####.#####..............#........T........#",
-	"#.........#######.########~~~~~==~~~~~.....#",
-	"#.........#.........#~~~~~~~~~~==~~~~~~~=~~#",
-	"#.........#.........#~~~~~#####..#####~~=~~#",
-	"#....@..............#.....#..........#.....#",
-	"#.........#....T....#.....#....T.....#.....#",
-	"#.........#.........#.....#..........#.....#",
-	"#.........#.........#.....############.....#",
-	"#####.#########.#####......................#",
-	"#.....^^^.#.........#......T...............#",
-	"#..^^^^^^^#.........#......................#",
-	"############################################",
-]
+const TRUNK_RADIUS := 0.33          # 树干挡光的半径（格）
+const FIREFLY_COLOR := Color(0.72, 1.0, 0.32)
+const FIREFLY_RADIUS := 2.0         # 格
+const FIREFLY_WANDER := 2.2         # 萤火虫离家最远多少格
 
+static var map_index := 0           # 当前地图（N 键切换后重新加载场景，静态变量会保留）
+var map_def: Dictionary
+var ambient_base := Color(0.1, 0.1, 0.1)
+var floor_bg := Color(0.18, 0.15, 0.125)
+var trees := {}                     # Vector2i -> true，树：不能走，只有树干挡光
+var fireflies: Array = []           # [{light, dot, home, seed}]
 var walls := {}                     # Vector2i -> true
 var water := {}                     # Vector2i -> true，河水：挡路，但不挡光、不挡视线
 var river_lights: Array = []        # [{light, x, cell}]，平时熄灭，被别的光照到才亮
@@ -132,7 +118,7 @@ var cast_queue: Array = []          # 这一回合要放的法术 [[Mage, "fire"
 
 # 火球
 var busy := false                   # 法术在播放时不接受输入
-var fireball_light: GridLight
+var spells: Spells                  # 火球、闪电的特效（spells.gd）
 
 # HUD
 var hud: Label
@@ -158,12 +144,17 @@ func _ready() -> void:
 	add_mat = CanvasItemMaterial.new()
 	add_mat.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
 
-	map_size = Vector2i(MAP[0].length(), MAP.size())
+	map_def = Maps.ALL[map_index]
+	ambient_base = map_def["ambient"]
+	floor_bg = map_def["floor_bg"]
+	var rows: Array = map_def["rows"]
+	map_size = Vector2i(rows[0].length(), rows.size())
 	var clean := map_rows
 	var light_cells: Array = []
+	var firefly_cells: Array[Vector2i] = []
 	var mage_spawns: Array[Vector2i] = []
-	for y in MAP.size():
-		var row: String = MAP[y]
+	for y in rows.size():
+		var row: String = rows[y]
 		var out := ""
 		for x in row.length():
 			var c: String = row[x]
@@ -174,13 +165,17 @@ func _ready() -> void:
 				player_spawn = p
 			elif c == "E":
 				mage_spawns.append(p)
-			elif c == "T" or c == "B":
+			elif c == "T" or c == "B" or c == "C":
 				light_cells.append([p, c])
+			elif c == "t":
+				trees[p] = true
+			elif c == "f":
+				firefly_cells.append(p)
 			elif c == "~":
 				water[p] = true
 			elif c == "^":
 				lava[p] = true
-			out += c if c in ["#", "~", "=", "^"] else "."
+			out += c if c in ["#", "~", "=", "^", "t", ":"] else "."
 		clean.append(out)
 
 	world = Node2D.new()
@@ -191,8 +186,8 @@ func _ready() -> void:
 	# 画布层次：world（默认层 0）→ 光照合成（1）→ fx 自发光特效（2）→ 玩家视野（3，fov.gd）→ HUD（4）
 	lights = LightSystem.new()
 	add_child(lights)
-	lights.ambient = AMBIENT
-	lights.setup(world, map_size, CELL, _is_wall, OCCLUDER_INSET, light_tex, 1)
+	lights.ambient = ambient_base
+	lights.setup(world, map_size, CELL, _is_wall, OCCLUDER_INSET, light_tex, 1, _is_trunk, TRUNK_RADIUS)
 
 	var fx_layer := CanvasLayer.new()
 	fx_layer.layer = 2
@@ -206,11 +201,16 @@ func _ready() -> void:
 	add_child(fov)                  # 在 lights 之后：每帧在它之后更新
 	fov.setup(lights, world, map_size, CELL, 3)
 
+	spells = Spells.new()
+	add_child(spells)
+	spells.setup(self, CELL)
+
 	# 地图切块画：地形改变时只重画所在的那一块
 	for cy in range(0, map_size.y, MAP_CHUNK.y):
 		for cx in range(0, map_size.x, MAP_CHUNK.x):
 			var mv: MapView = MapView.new()
 			mv.map = map_rows
+			mv.style = map_def["style"]
 			mv.cell = CELL
 			mv.font_size = FONT_SIZE
 			mv.region = Rect2i(Vector2i(cx, cy), MAP_CHUNK)
@@ -223,12 +223,21 @@ func _ready() -> void:
 	smoke.setup(map_size, CELL, _is_wall, lights)
 	fx_root.add_child(smoke)        # 在河、岩浆之上；之后加的 @ 轮廓在烟之上，方便在烟里找到自己
 
+	var forest: bool = map_def["style"] == "forest"
 	for lc in light_cells:
 		var p: Vector2i = lc[0]
-		if lc[1] == "T":
-			_add_static_light(p, Color(1.0, 0.6, 0.27), 7.5, 1.5, false, Color(1.0, 0.72, 0.4))
-		else:
-			_add_static_light(p, Color(0.38, 0.6, 1.0), 6.0, 1.3, true, Color(0.7, 0.8, 1.0))
+		match lc[1]:
+			"T":
+				_add_static_light(p, Color(1.0, 0.6, 0.27), 7.5, 1.5, false, Color(1.0, 0.72, 0.4))
+			"C":    # 篝火：比火把大、更亮，晃得更厉害
+				_add_static_light(p, Color(1.0, 0.52, 0.2), 9.0, 1.9, false, Color(1.0, 0.62, 0.25), "*", 1.6)
+			"B":
+				if forest:  # 发光蘑菇：青绿色、柔和
+					_add_static_light(p, Color(0.3, 0.95, 0.75), 4.5, 1.0, true, Color(0.55, 1.0, 0.85), "♠")
+				else:
+					_add_static_light(p, Color(0.38, 0.6, 1.0), 6.0, 1.3, true, Color(0.7, 0.8, 1.0))
+	for p in firefly_cells:
+		_add_firefly(p)
 
 	# 敌人
 	for sp in mage_spawns:
@@ -271,7 +280,7 @@ func _make_glyph(ch: String, col: Color) -> Glyph:
 	var g: Glyph = Glyph.new()
 	g.ch = ch
 	g.color = col
-	g.bg = FLOOR_BG
+	g.bg = floor_bg
 	g.cell = CELL
 	g.font_size = FONT_SIZE
 	return g
@@ -302,15 +311,53 @@ func _make_light(col: Color, radius_cells: float, energy: float) -> GridLight:
 	return lights.add_light(col, radius_cells, energy)
 
 
-func _add_static_light(p: Vector2i, col: Color, radius_cells: float, energy: float, calm: bool, glyph_col: Color) -> void:
+## wild：闪烁幅度的倍数（篝火比火把晃得厉害）
+func _add_static_light(p: Vector2i, col: Color, radius_cells: float, energy: float, calm: bool, glyph_col: Color,
+		ch := "*", wild := 1.0) -> void:
 	var center := (Vector2(p) + Vector2(0.5, 0.5)) * CELL
 	var l := _make_light(col, radius_cells, energy)
 	l.position = center
-	flickers.append({"light": l, "energy": energy, "pos": center, "seed": randf() * 1000.0, "calm": calm})
-	var g: Glyph = _make_glyph("*", glyph_col)
+	flickers.append({"light": l, "energy": energy, "pos": center, "seed": randf() * 1000.0, "calm": calm, "wild": wild})
+	var g: Glyph = _make_glyph(ch, glyph_col)
 	g.bg = Color(0, 0, 0, 0)
 	g.position = Vector2(p) * CELL
 	world.add_child(g)
+
+
+## 萤火虫：一个会飘的小光源（带阴影，飞到树后面会被挡住），加一个自发光的小亮点。
+## 它是真的光：飞到你身边会把你照亮，法师就看得见你了。
+func _add_firefly(p: Vector2i) -> void:
+	var home := _cell_center(p)
+	var l := _make_light(FIREFLY_COLOR, FIREFLY_RADIUS, 0.0)
+	l.position = home
+	var dot := Sprite2D.new()
+	dot.texture = light_tex
+	dot.scale = Vector2.ONE * (CELL * 0.32 / 512.0)
+	dot.material = add_mat
+	dot.position = home
+	world.add_child(dot)
+	fireflies.append({"light": l, "dot": dot, "home": home, "seed": randf() * 1000.0})
+
+
+func _update_fireflies() -> void:
+	for ff in fireflies:
+		var s: float = ff["seed"]
+		var pos: Vector2 = ff["home"] + Vector2(
+			noise.get_noise_2d(t * 0.25, s), noise.get_noise_2d(t * 0.25, s + 40.0)) * FIREFLY_WANDER * CELL
+		# 一明一暗：大部分时间微亮，隔几秒闪一下
+		var blink := pow(0.5 + 0.5 * sin(t * (1.3 + fmod(s, 0.7)) + s), 6.0)
+		var e := 0.18 + 0.9 * blink
+		var l: GridLight = ff["light"]
+		l.position = pos
+		l.energy = e
+		var dot: Sprite2D = ff["dot"]
+		dot.position = pos
+		dot.modulate = Color(FIREFLY_COLOR.r, FIREFLY_COLOR.g, FIREFLY_COLOR.b, 0.35 + 0.65 * blink)
+
+
+## 树（森林地图的 "t"）：不能走，光照遮罩里只画中间一圈树干
+func _is_trunk(p: Vector2i) -> bool:
+	return trees.has(p)
 
 
 func _is_wall(p: Vector2i) -> bool:
@@ -350,7 +397,7 @@ func _build_river() -> void:
 	wv.cell = CELL
 	wv.font_size = FONT_SIZE
 	wv.light_buffer = lights.light_buffer
-	wv.ambient = AMBIENT
+	wv.ambient = ambient_base
 	fx_root.add_child(wv)
 
 	for spot in _liquid_light_spots(water, RIVER_LIGHT_SPACING):
@@ -446,18 +493,20 @@ func _build_hud() -> void:
 
 
 func _update_hud() -> void:
-	hud.text = "方向键/WASD 移动   空格 等待   F 烟雾弹[%d]   L 提灯[%s]   O 视野[%s]   M 平滑移动[%s]   K 柔和阴影[%s]   V 法师视野[%s]" % [
+	hud.text = "方向键/WASD 移动  空格 等待  F 烟雾弹[%d]  L 提灯[%s]  O 视野[%s]  M 平滑移动[%s]  K 柔和阴影[%s]  V 法师视野[%s]  N 换地图[%s]" % [
 		smoke_bombs,
 		"开" if lantern.enabled else "关",
 		"开" if fov.enabled else "关",
 		"开" if smooth_move else "关",
 		"开" if lights.soft else "关",
 		"开" if vision_on else "关",
+		map_def["name"],
 	]
 	hp_label.text = "HP 无敌" if GOD_MODE else "HP %d / %d" % [max(player_hp, 0), PLAYER_MAX_HP]
 
 
-func _say(text: String) -> void:
+## 底部消息栏
+func say(text: String) -> void:
 	log_label.text = text
 
 
@@ -476,9 +525,9 @@ func _reset() -> void:
 		_respawn_mage(m)
 	cast_queue.clear()
 	_update_hud()
-	bolt_t = -1.0
+	spells.reset()
 	busy = false
-	_say("去找法师 M。它只看得见亮处的你：走暗处，或者按 F 扔烟雾弹挡住它的视线。开提灯会暴露自己。")
+	say(map_def["intro"])
 
 
 func _respawn_mage(m: Mage) -> void:
@@ -505,11 +554,13 @@ func _process(delta: float) -> void:
 		if f["calm"]:
 			l.energy = base * (1.0 + 0.05 * sin(t * 2.0 + s))
 		else:
-			l.energy = base * (1.0 + 0.14 * noise.get_noise_2d(t * 6.0, s))
+			var wild: float = f.get("wild", 1.0)
+			l.energy = base * (1.0 + 0.14 * wild * noise.get_noise_2d(t * 6.0, s))
 			var pos: Vector2 = f["pos"]
 			l.position = pos + Vector2(
 				noise.get_noise_2d(t * 3.0, s + 50.0),
-				noise.get_noise_2d(t * 3.0, s + 90.0)) * CELL * 0.08
+				noise.get_noise_2d(t * 3.0, s + 90.0)) * CELL * 0.08 * wild
+	_update_fireflies()
 	lantern.energy = 1.0 + 0.03 * sin(t * 9.0)
 	_update_river(delta)
 	# 岩浆光：缓慢、厚重地起伏（比火把慢得多）
@@ -525,11 +576,7 @@ func _process(delta: float) -> void:
 			m.charge_light.energy = (0.9 + 0.3 * sin(t * 13.0)) * a
 			m.charge_light.radius = (1.8 + 1.2 * a + 0.25 * sin(t * 11.0)) * CELL
 
-	# 火球本身闪烁
-	if is_instance_valid(fireball_light):
-		fireball_light.energy = 1.8 * (1.0 + 0.12 * sin(t * 31.0) + 0.08 * sin(t * 17.0))
-
-	_update_bolt(delta)
+	spells.update(delta, t)
 	_update_mage_visibility(delta)
 
 	# 画面震动
@@ -579,7 +626,7 @@ func _compute_vision() -> void:
 		for y in range(m.cell.y - r, m.cell.y + r + 1):
 			for x in range(m.cell.x - r, m.cell.x + r + 1):
 				var c := Vector2i(x, y)
-				if seen.get(c, false) or _is_wall(c) or not _in_mage_sight(m, c):
+				if seen.get(c, false) or _is_wall(c) or trees.has(c) or not _in_mage_sight(m, c):
 					continue
 				seen[c] = _near(m, c) or _cell_lum(c, true) >= STEALTH_LIT
 	for c in seen:
@@ -629,6 +676,9 @@ func _unhandled_input(event) -> void:
 	elif k == KEY_O:
 		fov.enabled = not fov.enabled
 		_update_hud()
+	elif k == KEY_N:
+		map_index = (map_index + 1) % Maps.ALL.size()
+		get_tree().reload_current_scene.call_deferred()
 	elif k == KEY_V:
 		vision_on = not vision_on
 		vision_view.visible = vision_on
@@ -652,13 +702,13 @@ func act(d: Vector2i) -> void:
 		var target := _mage_at(n)
 		if target:
 			_hit_mage(target)
-		elif _is_wall(n):
+		elif _is_wall(n) or trees.has(n):
 			return
 		elif water.has(n):
-			_say("河水太急，过不去。从桥 = 上走。")
+			say("河水太急，过不去。从桥 = 上走。")
 			return
 		elif lava.has(n):
-			_say("岩浆烫得吓人，还是别踩了。")
+			say("岩浆烫得吓人，还是别踩了。")
 			return
 		else:
 			_move_player(n)
@@ -673,12 +723,12 @@ func throw_smoke() -> void:
 	if busy or moving:
 		return
 	if smoke_bombs <= 0:
-		_say("烟雾弹用完了。")
+		say("烟雾弹用完了。")
 		return
 	smoke_bombs -= 1
 	smoke.emit(player_cell)
 	_update_hud()
-	_say("你在脚下摔碎一颗烟雾弹，浓烟滚滚冒了出来。")
+	say("你在脚下摔碎一颗烟雾弹，浓烟滚滚冒了出来。")
 	_end_turn()
 
 
@@ -718,21 +768,21 @@ func _mage_at(c: Vector2i) -> Mage:
 func _hit_mage(m: Mage) -> void:
 	m.hp -= 1
 	_flash(m.glyph, Color.WHITE, MAGE_COLOR, 0.16)
-	_burst(_cell_center(m.cell), 12, Color(1.0, 0.95, 0.85), 90.0)
+	spells.burst(_cell_center(m.cell), 12, Color(1.0, 0.95, 0.85), 90.0)
 	if m.hp <= 0:
 		m.alive = false
 		m.charging = false
 		m.charge_light.enabled = false
 		m.respawn = 12
 		m.glyph.set_look("%", Color(0.48, 0.23, 0.19))
-		_say("你击倒了法师。它过一会儿会再出现。")
+		say("你击倒了法师。它过一会儿会再出现。")
 	elif m.charging:
 		m.charging = false
 		m.charge_light.enabled = false
 		m.cd = 1
-		_say("你打断了法师的吟唱！")
+		say("你打断了法师的吟唱！")
 	else:
-		_say("你击中了法师（剩余 %d）。" % m.hp)
+		say("你击中了法师（剩余 %d）。" % m.hp)
 
 
 ## 所有法师依次行动（逻辑上同一时刻决定）；要放的法术进 cast_queue，画面上一个放完再放下一个。
@@ -745,7 +795,7 @@ func _enemy_turn() -> void:
 			best = r
 	vision_dirty = true             # 光会变（法术、火把闪烁），每回合刷新一次视野图
 	if best[0] >= 0:
-		_say(best[1])
+		say(best[1])
 	if not cast_queue.is_empty():
 		_next_cast()
 
@@ -783,7 +833,7 @@ func _mage_turn(m: Mage) -> Array:
 	return [-1, ""]
 
 
-## 放队列里的下一个法术；放完（火球炸开 / 闪电熄灭）由 _cast_done 接着调用。队列空了才解除 busy
+## 放队列里的下一个法术；放完（火球炸开 / 闪电熄灭）由 cast_done 接着调用。队列空了才解除 busy
 func _next_cast() -> void:
 	if cast_queue.is_empty() or player_dead:
 		cast_queue.clear()
@@ -794,15 +844,19 @@ func _next_cast() -> void:
 	var m: Mage = c[0]
 	m.charge_light.enabled = false
 	var more := "（还有一个！）" if not cast_queue.is_empty() else ""
+	var from := _cell_center(m.cell)
+	var to := _cell_center(player_cell)
+	var delay := (move_time if moving else 0.0) + 0.06   # 等玩家这一步走完再出手
 	if c[1] == "fire":
-		_say("火球飞过来了！" + more)
-		_fire(m)
+		say("火球飞过来了！" + more)
+		spells.fireball(from, to, delay)
 	else:
-		_say("闪电劈了过来！" + more)
-		_cast_bolt(m)
+		say("闪电劈了过来！" + more)
+		spells.bolt(from, to, delay)
 
 
-func _cast_done() -> void:
+## 一个法术放完了（spells.gd 回调）：还有就隔 CAST_GAP 放下一个，没有就解除 busy
+func cast_done() -> void:
 	if cast_queue.is_empty():
 		busy = false
 	else:
@@ -886,117 +940,7 @@ func _cell_center(p: Vector2i) -> Vector2:
 	return (Vector2(p) + Vector2(0.5, 0.5)) * CELL
 
 
-# ---------------------------------------------------------------- 火球
-
-func _fire(m: Mage) -> void:
-	busy = true
-	var from := _cell_center(m.cell)
-	var to := Vector2(player_cell) * CELL + Vector2(CELL, CELL) * 0.5
-	var delay := (move_time if moving else 0.0) + 0.06   # 等玩家这一步走完再出手
-	get_tree().create_timer(delay).timeout.connect(func(): _spawn_fireball(from, to))
-
-
-func _spawn_fireball(from: Vector2, to: Vector2) -> void:
-	var dir := (to - from).normalized()
-	var fb := Node2D.new()
-	fb.position = from
-	world.add_child(fb)
-
-	# 发光的核心：用光照纹理本身当一个小光球，叠加混合
-	var core := Sprite2D.new()
-	core.texture = light_tex
-	core.scale = Vector2.ONE * (CELL * 1.1 / 512.0)
-	core.modulate = Color(1.0, 0.78, 0.45)
-	core.material = add_mat
-	fb.add_child(core)
-
-	# 火球的光：跟着火球移动、投射阴影
-	fireball_light = _make_light(Color(1.0, 0.46, 0.16), 4.6, 1.8)
-	fireball_light.follow = fb
-
-	# 拖尾火星（local_coords = false，粒子留在世界里，形成尾巴）
-	var trail := CPUParticles2D.new()
-	trail.amount = 48
-	trail.lifetime = 0.45
-	trail.local_coords = false
-	trail.direction = -dir
-	trail.spread = 30.0
-	trail.gravity = Vector2.ZERO
-	trail.initial_velocity_min = 15.0
-	trail.initial_velocity_max = 45.0
-	trail.damping_min = 20.0
-	trail.damping_max = 40.0
-	trail.scale_amount_min = 2.0
-	trail.scale_amount_max = 4.0
-	trail.color_ramp = _fade_gradient(Color(1.0, 0.7, 0.3))
-	trail.material = add_mat
-	fb.add_child(trail)
-
-	var dur := from.distance_to(to) / (FIREBALL_SPEED * CELL)
-	var tw := create_tween()
-	tw.tween_property(fb, "position", to, dur)
-	tw.finished.connect(func(): _explode(fb, trail, to))
-
-
-func _explode(fb: Node2D, trail: CPUParticles2D, pos: Vector2) -> void:
-	# 火球消失，但让拖尾粒子自然消散
-	if is_instance_valid(fireball_light):
-		fireball_light.queue_free()
-	fireball_light = null
-	for c in fb.get_children():
-		if c is Sprite2D:
-			c.queue_free()
-	trail.emitting = false
-	get_tree().create_timer(0.6).timeout.connect(fb.queue_free)
-
-	# 爆炸闪光：一个很亮的光源，迅速变大、变暗
-	var boom := _make_light(Color(1.0, 0.6, 0.25), 3.2, 2.6)
-	boom.position = pos
-	var tw := create_tween().set_parallel(true)
-	tw.tween_property(boom, "energy", 0.0, 0.65).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
-	tw.tween_property(boom, "radius", boom.radius * 1.9, 0.65) \
-		.set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
-	tw.chain().tween_callback(boom.queue_free)
-
-	_burst(pos, 30, Color(1.0, 0.68, 0.3), 160.0)
-	shake_left = 0.26
-
-	var hit_cell := Vector2i(floori(pos.x / CELL), floori(pos.y / CELL))
-	if hit_cell == player_cell:
-		_hurt("火球", Color(1.0, 0.42, 0.24))
-	else:
-		_say("火球砸在墙上炸开了。")
-	_cast_done()
-
-
-func _burst(pos: Vector2, count: int, col: Color, speed: float) -> void:
-	var p := CPUParticles2D.new()
-	p.position = pos
-	p.one_shot = true
-	p.explosiveness = 1.0
-	p.amount = count
-	p.lifetime = 0.7
-	p.spread = 180.0
-	p.gravity = Vector2.ZERO
-	p.initial_velocity_min = speed * 0.4
-	p.initial_velocity_max = speed
-	p.damping_min = speed * 1.5
-	p.damping_max = speed * 2.5
-	p.scale_amount_min = 2.0
-	p.scale_amount_max = 4.0
-	p.color_ramp = _fade_gradient(col)
-	p.material = add_mat
-	p.emitting = true
-	world.add_child(p)
-	get_tree().create_timer(1.0).timeout.connect(p.queue_free)
-
-
-func _fade_gradient(col: Color) -> Gradient:
-	var g := Gradient.new()
-	g.offsets = PackedFloat32Array([0.0, 1.0])
-	g.colors = PackedColorArray([col, Color(col.r, col.g * 0.5, col.b * 0.3, 0.0)])
-	return g
-
+# ---------------------------------------------------------------- 受击
 
 func _flash(g: Glyph, flash_col: Color, normal_col: Color, secs: float) -> void:
 	g.set_look(g.ch, flash_col)
@@ -1008,142 +952,24 @@ func _unflash(g: Glyph, normal_col: Color) -> void:
 		g.set_look(g.ch, normal_col)
 
 
-# ---------------------------------------------------------------- 闪电
-
-const BOLT_DUR := 0.52
-
-var bolt_t := -1.0                  # 闪电开始后的时间；-1 表示没有闪电
-var bolt_from := Vector2.ZERO
-var bolt_to := Vector2.ZERO
-var bolt_lights: Array[GridLight] = []
-var bolt_lines: Array[Line2D] = []
-var bolt_regen := 0.0
+## 震屏 secs 秒
+func shake(secs: float) -> void:
+	shake_left = secs
 
 
-func _cast_bolt(m: Mage) -> void:
-	busy = true
-	var from := _cell_center(m.cell)
-	var to := Vector2(player_cell) * CELL + Vector2(CELL, CELL) * 0.5
-	var delay := (move_time if moving else 0.0) + 0.06
-	get_tree().create_timer(delay).timeout.connect(func(): _start_bolt(from, to))
-
-
-func _start_bolt(from: Vector2, to: Vector2) -> void:
-	bolt_from = from
-	bolt_to = to
-	bolt_t = 0.0
-	bolt_regen = 0.0
-	# 沿着电弧放一串冷白色光源：整条路径周围都会被照亮，柱子会投出好几条影子
-	var k: int = max(1, roundi(from.distance_to(to) / CELL / 1.8))
-	for i in range(k + 1):
-		var is_end := i == k
-		var l := _make_light(Color(0.82, 0.88, 1.0) if is_end else Color(0.6, 0.75, 1.0), 5.2 if is_end else 4.6, 0.0)
-		l.position = from.lerp(to, float(i) / k)
-		l.set_meta("end", is_end)
-		bolt_lights.append(l)
-	# 命中
-	_burst(to, 24, Color(0.8, 0.88, 1.0), 140.0)
-	shake_left = 0.2
-	_hurt("闪电", Color(0.74, 0.84, 1.0))
-
-
-## 频闪的亮度曲线：猛亮 → 暗 → 再亮 → 慢慢熄灭
-func _bolt_envelope(a: float) -> float:
-	if a < 0.12:
-		return 1.0
-	if a < 0.2:
-		return 0.2
-	if a < 0.34:
-		return 0.95
-	if a < 0.4:
-		return 0.35
-	return 0.85 * pow(1.0 - (a - 0.4) / 0.6, 1.6)
-
-
-func _update_bolt(delta: float) -> void:
-	if bolt_t < 0.0:
-		return
-	bolt_t += delta
-	var a := bolt_t / BOLT_DUR
-	if a >= 1.0:
-		for l in bolt_lights:
-			l.queue_free()
-		bolt_lights.clear()
-		_clear_bolt_lines()
-		bolt_t = -1.0
-		lights.ambient = AMBIENT
-		_cast_done()
-		return
-	var be := _bolt_envelope(a)
-	for l in bolt_lights:
-		l.energy = (2.6 if l.get_meta("end") else 2.0) * be
-	# 环境光也一起闪一下：整个房间被照亮的感觉
-	lights.ambient = AMBIENT.lerp(Color(0.42, 0.47, 0.66), be * 0.6)
-	bolt_regen -= delta
-	if bolt_regen <= 0.0:
-		bolt_regen = randf_range(0.045, 0.075)
-		_build_bolt_lines()
-	for ln in bolt_lines:
-		ln.modulate.a = be
-
-
-func _clear_bolt_lines() -> void:
-	for ln in bolt_lines:
-		ln.queue_free()
-	bolt_lines.clear()
-
-
-## 重新随机一条折线电弧（加 2~3 条分叉），每层画三遍：外层光晕、中层、白色内芯
-func _build_bolt_lines() -> void:
-	_clear_bolt_lines()
-	var d := bolt_to - bolt_from
-	var len_cells := d.length() / CELL
-	var u := d.normalized()
-	var perp := Vector2(-u.y, u.x)
-	var n: int = max(5, ceili(len_cells * 2.4))
-	var main := PackedVector2Array()
-	for i in range(n + 1):
-		var tt := float(i) / n
-		var off := 0.0 if (i == 0 or i == n) else randf_range(-0.4, 0.4) * sin(PI * tt)
-		main.append(bolt_from + d * tt + perp * off * CELL)
-	var paths: Array = [[main, 1.0]]
-	for j in range(2 + (1 if randf() < 0.5 else 0)):
-		var p: Vector2 = main[int(n * randf_range(0.2, 0.75))]
-		var ang := u.angle() + (1.0 if randf() < 0.5 else -1.0) * randf_range(0.45, 0.95)
-		var blen := randf_range(1.0, 2.6) * CELL
-		var br := PackedVector2Array([p])
-		for i in range(4):
-			p += Vector2.from_angle(ang) * blen / 4.0 + Vector2(randf_range(-0.12, 0.12), randf_range(-0.12, 0.12)) * CELL
-			br.append(p)
-		paths.append([br, 0.55])
-	var layers := [[0.5, Color(0.43, 0.59, 1.0, 0.3)], [0.18, Color(0.73, 0.82, 1.0, 0.85)], [0.06, Color(1, 1, 1, 1)]]
-	for layer in layers:
-		for path in paths:
-			var ln := Line2D.new()
-			ln.points = path[0]
-			ln.width = CELL * float(layer[0]) * float(path[1])
-			ln.default_color = layer[1]
-			ln.joint_mode = Line2D.LINE_JOINT_ROUND
-			ln.begin_cap_mode = Line2D.LINE_CAP_ROUND
-			ln.end_cap_mode = Line2D.LINE_CAP_ROUND
-			ln.material = add_mat
-			fx_root.add_child(ln)
-			bolt_lines.append(ln)
-
-
-## 受到攻击（无敌模式下只闪色、不扣血）
-func _hurt(what: String, flash_col: Color) -> void:
+## 受到攻击（无敌模式下只闪色、不扣血）。spells.gd 命中时回调
+func hurt(what: String, flash_col: Color) -> void:
 	var dmg := 2 + (1 if randf() < 0.4 else 0)
 	if GOD_MODE:
 		_flash(player, flash_col, Color(1.0, 0.97, 0.9), 0.38)
-		_say("%s命中！（无敌，%d 点伤害没有扣掉）" % [what, dmg])
+		say("%s命中！（无敌，%d 点伤害没有扣掉）" % [what, dmg])
 		return
 	player_hp -= dmg
 	_update_hud()
 	if player_hp <= 0:
 		player_dead = true
 		player.set_look("@", Color(0.42, 0.23, 0.19))
-		_say("你被%s击倒了。按任意方向键重新开始。" % what)
+		say("你被%s击倒了。按任意方向键重新开始。" % what)
 	else:
 		_flash(player, flash_col, Color(1.0, 0.97, 0.9), 0.38)
-		_say("%s命中！受到 %d 点伤害。" % [what, dmg])
+		say("%s命中！受到 %d 点伤害。" % [what, dmg])
